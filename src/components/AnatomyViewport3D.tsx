@@ -1,12 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { Eye, Layers, Pause, Play, RotateCcw, Sparkles } from 'lucide-react';
+import { Eye, Layers, Pause, Play, RotateCcw, ShieldAlert, Sparkles, User } from 'lucide-react';
 import type {
   CameraPresetId,
   JointPoseState,
   MuscleGroupId,
   PlaneId,
+  RegionId,
 } from '../types/kinesio';
 import { PLANES } from '../data/anatomyData';
 
@@ -18,10 +19,12 @@ interface AnatomyViewport3DProps {
   showMusclesByDefault?: boolean;
   titleBadge?: string;
   subtitleBadge?: string;
+  pathologyBadge?: string;
   angleValueLabel?: string;
   romMaxLabel?: string;
   isPlaying?: boolean;
   onTogglePlay?: () => void;
+  onPickRegion?: (regionId: RegionId) => void;
   compact?: boolean;
   hidePlaneHelper?: boolean;
 }
@@ -153,6 +156,8 @@ interface RigRefs {
   lAnklePivot: THREE.Group;
   jointAnchors: Record<string, THREE.Object3D>;
   jointRings: Record<string, THREE.Mesh>;
+  pickableJoints: { mesh: THREE.Object3D; regionId: RegionId }[];
+  skinShells: THREE.Mesh[];
   muscles: Partial<Record<MuscleGroupId, THREE.Mesh[]>>;
   planeGroup: THREE.Group;
   sagittalPlane: THREE.Mesh;
@@ -170,10 +175,12 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
   showMusclesByDefault = true,
   titleBadge,
   subtitleBadge,
+  pathologyBadge,
   angleValueLabel,
   romMaxLabel,
   isPlaying,
   onTogglePlay,
+  onPickRegion,
   compact = false,
   hidePlaneHelper = false,
 }) => {
@@ -183,8 +190,10 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
   const showPlaneRef = useRef<boolean>(showPlaneByDefault);
   const showAllPlanesRef = useRef<boolean>(false);
   const showMusclesRef = useRef<boolean>(showMusclesByDefault);
+  const showSkinRef = useRef<boolean>(true);
   const activePlaneRef = useRef<PlaneId>(activePlane);
   const hidePlaneHelperRef = useRef<boolean>(hidePlaneHelper);
+  const onPickRegionRef = useRef(onPickRegion);
 
   const cameraLerpRef = useRef<{
     active: boolean;
@@ -199,11 +208,16 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
   const [showPlane, setShowPlane] = useState(showPlaneByDefault);
   const [showAllPlanes, setShowAllPlanes] = useState(false);
   const [showMuscles, setShowMuscles] = useState(showMusclesByDefault);
+  const [showSkin, setShowSkin] = useState(true);
   const [activeCamButton, setActiveCamButton] = useState<string>('auto');
 
   useEffect(() => {
     poseRef.current = pose;
   }, [pose]);
+
+  useEffect(() => {
+    onPickRegionRef.current = onPickRegion;
+  }, [onPickRegion]);
 
   useEffect(() => {
     activePlaneRef.current = activePlane;
@@ -224,6 +238,10 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
   useEffect(() => {
     showMusclesRef.current = showMuscles;
   }, [showMuscles]);
+
+  useEffect(() => {
+    showSkinRef.current = showSkin;
+  }, [showSkin]);
 
   const moveCameraTo = (preset: CameraPresetId, tag = 'auto') => {
     const spec = CAMERA_PRESETS[preset] ?? CAMERA_PRESETS['full-front'];
@@ -361,6 +379,17 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
 
     const jointAnchors: Record<string, THREE.Object3D> = {};
     const jointRings: Record<string, THREE.Mesh> = {};
+    const pickableJoints: { mesh: THREE.Object3D; regionId: RegionId }[] = [];
+    const skinShells: THREE.Mesh[] = [];
+    const JOINT_KEY_TO_REGION: Record<string, RegionId> = {
+      rShoulder: 'shoulder',
+      rElbow: 'elbow',
+      rWrist: 'wrist',
+      trunk: 'trunk',
+      rHip: 'hip',
+      scapula: 'scapula',
+      rAnkle: 'foot',
+    };
     const addJointRing = (key: string, parent: THREE.Object3D, radius: number) => {
       const ring = new THREE.Mesh(
         new THREE.TorusGeometry(radius, 0.0045, 10, 32),
@@ -369,6 +398,15 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
       parent.add(ring);
       jointAnchors[key] = parent;
       jointRings[key] = ring;
+      const regionId = JOINT_KEY_TO_REGION[key];
+      if (regionId) {
+        const hitSphere = new THREE.Mesh(
+          new THREE.SphereGeometry(radius * 1.15, 10, 10),
+          new THREE.MeshBasicMaterial({ visible: false })
+        );
+        parent.add(hitSphere);
+        pickableJoints.push({ mesh: hitSphere, regionId });
+      }
     };
 
     // ==================== BUILD ANATOMICAL RIG ====================
@@ -396,6 +434,7 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
     const pelvisShell = new THREE.Mesh(new THREE.CylinderGeometry(0.165, 0.155, 0.17, 24), shellMat);
     pelvisShell.scale.set(1.08, 1, 0.72);
     pelvisGroup.add(pelvisShell);
+    skinShells.push(pelvisShell);
 
     // Trunk Group (pivots at L5)
     const trunkGroup = new THREE.Group();
@@ -439,6 +478,7 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
     torsoShell.scale.set(1.06, 1, 0.68);
     torsoShell.position.set(0, 0.27, 0.01);
     trunkGroup.add(torsoShell);
+    skinShells.push(torsoShell);
 
     // Trunk muscles
     registerMuscle('abs', trunkGroup, new THREE.CapsuleGeometry(0.042, 0.18, 8, 12), [-0.045, 0.14, 0.088], [0, 0, 0], [0.85, 1, 0.42]);
@@ -472,6 +512,7 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
     const headShell = new THREE.Mesh(new THREE.SphereGeometry(0.112, 22, 18), shellMat);
     headShell.scale.set(0.88, 1.1, 0.98);
     headGroup.add(headShell);
+    skinShells.push(headShell);
 
     // Subtle facial direction visor so anterior (+Z) is immediately readable
     const visor = new THREE.Mesh(
@@ -542,6 +583,7 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
       const upperArmShell = new THREE.Mesh(new THREE.CapsuleGeometry(0.045, 0.21, 10, 16), shellMat);
       upperArmShell.position.set(0, -0.15, 0);
       shoulderPivot.add(upperArmShell);
+      skinShells.push(upperArmShell);
 
       if (side === -1) {
         registerMuscle('deltoid-ant', shoulderPivot, new THREE.SphereGeometry(0.046, 12, 10), [0.012, -0.025, 0.036], [0, 0, 0], [0.85, 1.25, 0.65]);
@@ -578,6 +620,7 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
       const forearmShell = new THREE.Mesh(new THREE.CylinderGeometry(0.038, 0.027, 0.25, 16), shellMat);
       forearmShell.position.set(0, -0.13, 0);
       forearmTwist.add(forearmShell);
+      skinShells.push(forearmShell);
 
       if (side === -1) {
         registerMuscle('forearm-pronator', elbowPivot, new THREE.CapsuleGeometry(0.018, 0.11, 8, 10), [0, -0.085, 0.024], [0, 0, -0.58]);
@@ -663,6 +706,7 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
       const thighShell = new THREE.Mesh(new THREE.CylinderGeometry(0.074, 0.054, 0.4, 20), shellMat);
       thighShell.position.set(0, -0.21, 0);
       hipPivot.add(thighShell);
+      skinShells.push(thighShell);
 
       if (side === -1) {
         registerMuscle('hip-flexors', hipPivot, new THREE.CapsuleGeometry(0.028, 0.13, 8, 12), [0.01, -0.06, 0.048], [0.22, 0, 0]);
@@ -699,6 +743,7 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
       const shinShell = new THREE.Mesh(new THREE.CylinderGeometry(0.054, 0.034, 0.39, 18), shellMat);
       shinShell.position.set(0, -0.205, 0);
       kneePivot.add(shinShell);
+      skinShells.push(shinShell);
 
       if (side === -1) {
         registerMuscle('tibialis-ant', kneePivot, new THREE.CapsuleGeometry(0.022, 0.21, 8, 10), [-0.014, -0.18, 0.032]);
@@ -828,6 +873,8 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
       lAnklePivot: lLeg.anklePivot,
       jointAnchors,
       jointRings,
+      pickableJoints,
+      skinShells,
       muscles: musclesMap,
       planeGroup,
       sagittalPlane,
@@ -836,6 +883,34 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
       axisRod,
       goniometerMesh,
     };
+
+    // Raycaster for 3D Direct Joint Pin-Inspection (Click a joint to jump to its region!)
+    const raycaster = new THREE.Raycaster();
+    const pointerNdc = new THREE.Vector2();
+    let downX = 0;
+    let downY = 0;
+    const onPointerDown = (ev: PointerEvent) => {
+      downX = ev.clientX;
+      downY = ev.clientY;
+    };
+    const onPointerUp = (ev: PointerEvent) => {
+      if (!onPickRegionRef.current || !rigRef.current) return;
+      if (Math.hypot(ev.clientX - downX, ev.clientY - downY) > 6) return;
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointerNdc.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+      pointerNdc.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointerNdc, camera);
+      const targets = rigRef.current.pickableJoints.map((item) => item.mesh);
+      const hits = raycaster.intersectObjects(targets, false);
+      if (hits.length > 0) {
+        const matched = rigRef.current.pickableJoints.find((item) => item.mesh === hits[0].object);
+        if (matched) {
+          onPickRegionRef.current(matched.regionId);
+        }
+      }
+    };
+    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('pointerup', onPointerUp);
 
     // ResizeObserver for crisp layout adaptation
     const resizeObserver = new ResizeObserver((entries) => {
@@ -936,15 +1011,21 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
         rig.lAnklePivot.rotation.x = lerpVal(rig.lAnklePivot.rotation.x, p.lAnkleX ?? 0);
         rig.lAnklePivot.rotation.z = lerpVal(rig.lAnklePivot.rotation.z, p.lAnkleZ ?? 0);
 
-        // Highlight active joint ring with clinical pulse
+        // Toggle Layer Dissection: Skin Shell layer
+        rig.skinShells.forEach((sh) => {
+          sh.visible = showSkinRef.current;
+        });
+
+        // Highlight active joint ring with clinical pulse (turns crimson during pathology alert!)
         const activeKey = p.activeJointKey ?? 'rShoulder';
-        const pulse = 0.65 + 0.35 * Math.sin(elapsed * 4.2);
+        const isPathologyAlert = Boolean(p.pathologyAlert);
+        const pulse = 0.65 + 0.35 * Math.sin(elapsed * (isPathologyAlert ? 7.2 : 4.2));
         Object.entries(rig.jointRings).forEach(([k, ring]) => {
           const mat = ring.material as THREE.MeshBasicMaterial;
           if (k === activeKey) {
-            mat.color.set('#22d3ee');
+            mat.color.set(isPathologyAlert ? '#f43f5e' : '#22d3ee');
             mat.opacity = 0.85 * pulse + 0.15;
-            ring.scale.setScalar(1.06 + 0.08 * pulse);
+            ring.scale.setScalar((isPathologyAlert ? 1.18 : 1.06) + 0.1 * pulse);
           } else {
             mat.color.set('#38bdf8');
             mat.opacity = 0.16;
@@ -952,24 +1033,32 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
           }
         });
 
-        // Highlight active Agonist muscles in warm anatomical coral-crimson
+        // Dual-color Reciprocal Inhibition: Agonists (Coral-Red contracting) vs Antagonists (Ice-Blue elongating)
         const activeMuscleSet = new Set(p.activeMuscles ?? []);
+        const antagonistMuscleSet = new Set(p.antagonistMuscles ?? []);
         Object.entries(rig.muscles).forEach(([mId, meshes]) => {
           if (!meshes) return;
-          const isActive = showMusclesRef.current && activeMuscleSet.has(mId as MuscleGroupId);
+          const isAgonist = showMusclesRef.current && activeMuscleSet.has(mId as MuscleGroupId);
+          const isAntagonist =
+            showMusclesRef.current && !isAgonist && antagonistMuscleSet.has(mId as MuscleGroupId);
           meshes.forEach((mesh) => {
             mesh.visible = showMusclesRef.current;
             const mat = mesh.material as THREE.MeshStandardMaterial;
-            if (isActive) {
+            if (isAgonist) {
               mat.color.set('#fb7185');
               mat.emissive.set('#e11d48');
-              mat.emissiveIntensity = 0.52 + 0.28 * pulse;
-              mat.opacity = 0.88;
+              mat.emissiveIntensity = 0.55 + 0.3 * pulse;
+              mat.opacity = 0.9;
+            } else if (isAntagonist) {
+              mat.color.set('#38bdf8');
+              mat.emissive.set('#0284c7');
+              mat.emissiveIntensity = 0.36 + 0.14 * pulse;
+              mat.opacity = 0.72;
             } else {
               mat.color.set('#475569');
               mat.emissive.set('#000000');
               mat.emissiveIntensity = 0;
-              mat.opacity = 0.2;
+              mat.opacity = 0.16;
             }
           });
         });
@@ -1046,6 +1135,8 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
     return () => {
       cancelAnimationFrame(frameId);
       resizeObserver.disconnect();
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('pointerup', onPointerUp);
       controls.removeEventListener('start', stopAutoLerp);
       controls.dispose();
       renderer.dispose();
@@ -1079,6 +1170,12 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
                 </div>
               )}
             </div>
+          </div>
+        )}
+        {pathologyBadge && (
+          <div className="viewport-pathology-chip" role="status">
+            <ShieldAlert size={13} aria-hidden="true" />
+            <span>病理仿真：{pathologyBadge}</span>
           </div>
         )}
         {!hidePlaneHelper && (
@@ -1142,7 +1239,13 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
         </div>
 
         <div className="viewport-toolbar-group">
-          {!hidePlaneHelper && (
+          {pathologyBadge && (
+          <div className="viewport-pathology-chip" role="status">
+            <ShieldAlert size={13} aria-hidden="true" />
+            <span>病理仿真：{pathologyBadge}</span>
+          </div>
+        )}
+        {!hidePlaneHelper && (
             <>
               <button
                 type="button"
@@ -1171,12 +1274,21 @@ export const AnatomyViewport3D: React.FC<AnatomyViewport3DProps> = ({
           )}
           <button
             type="button"
+            className={`vp-btn ${showSkin ? 'is-active' : ''}`}
+            aria-pressed={showSkin}
+            onClick={() => setShowSkin((v) => !v)}
+          >
+            <User size={14} aria-hidden="true" />
+            体表层
+          </button>
+          <button
+            type="button"
             className={`vp-btn ${showMuscles ? 'is-active' : ''}`}
             aria-pressed={showMuscles}
             onClick={() => setShowMuscles((v) => !v)}
           >
             <Sparkles size={14} aria-hidden="true" />
-            原动肌高亮
+            肌群层
           </button>
           {onTogglePlay && (
             <button

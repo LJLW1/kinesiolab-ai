@@ -8,6 +8,7 @@ import {
   Compass,
   Sliders,
   Sparkles,
+  Stethoscope,
 } from 'lucide-react';
 import { JOINT_MOTIONS, MOTION_BY_ID, PLANES, REGIONS } from '../data/anatomyData';
 import type { PlaneId, RegionId } from '../types/kinesio';
@@ -16,6 +17,7 @@ import { AnatomyViewport3D } from './AnatomyViewport3D';
 interface AnatomySandboxProps {
   exploredMotionIds: string[];
   onExploreMotion: (motionId: string) => void;
+  onExplorePathology: (motionId: string, conditionName: string) => void;
   onJumpToAIPose: (protocolId?: string) => void;
 }
 
@@ -29,11 +31,13 @@ const REGION_TO_AI_PROTOCOL: Partial<Record<RegionId, string>> = {
 export const AnatomySandbox: React.FC<AnatomySandboxProps> = ({
   exploredMotionIds,
   onExploreMotion,
+  onExplorePathology,
   onJumpToAIPose,
 }) => {
   const [selectedRegion, setSelectedRegion] = useState<RegionId>('shoulder');
   const [selectedMotionId, setSelectedMotionId] = useState<string>('shoulder-abduction');
   const [planeFilter, setPlaneFilter] = useState<PlaneId | 'all'>('all');
+  const [pathologyMode, setPathologyMode] = useState<boolean>(false);
   const [isPlaying, setIsPlaying] = useState<boolean>(() => {
     if (typeof window !== 'undefined' && window.matchMedia) {
       return !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -57,7 +61,16 @@ export const AnatomySandbox: React.FC<AnatomySandboxProps> = ({
 
   useEffect(() => {
     onExploreMotion(activeMotion.id);
-  }, [activeMotion.id, onExploreMotion]);
+    if (!activeMotion.pathology) {
+      setPathologyMode(false);
+    }
+  }, [activeMotion.id, activeMotion.pathology, onExploreMotion]);
+
+  useEffect(() => {
+    if (pathologyMode && activeMotion.pathology) {
+      onExplorePathology(activeMotion.id, activeMotion.pathology.conditionName);
+    }
+  }, [pathologyMode, activeMotion.id, activeMotion.pathology, onExplorePathology]);
 
   // Smooth ping-pong animation loop when playing
   useEffect(() => {
@@ -82,15 +95,27 @@ export const AnatomySandbox: React.FC<AnatomySandboxProps> = ({
     return () => cancelAnimationFrame(rafId);
   }, [isPlaying, speed, activeMotion.id, activeMotion.plane]);
 
-  const currentPose = useMemo(
-    () => activeMotion.evaluatePose(progress),
-    [activeMotion, progress]
-  );
+  const isPathologyActive = pathologyMode && Boolean(activeMotion.pathology);
+
+  const currentPose = useMemo(() => {
+    if (isPathologyActive && activeMotion.pathology) {
+      return activeMotion.pathology.evaluatePathologyPose(progress);
+    }
+    const basePose = activeMotion.evaluatePose(progress);
+    return {
+      ...basePose,
+      antagonistMuscles: basePose.antagonistMuscles ?? activeMotion.antagonistMuscles,
+    };
+  }, [activeMotion, progress, isPathologyActive]);
 
   const currentNumericVal = useMemo(() => {
+    if (isPathologyActive && activeMotion.pathology) {
+      const val = activeMotion.pathology.maxRomDeg * progress;
+      return `${val.toFixed(0)}${activeMotion.unit}`;
+    }
     const val = activeMotion.romMin + (activeMotion.romMax - activeMotion.romMin) * progress;
     return `${val.toFixed(activeMotion.unit === 'cm' ? 1 : 0)}${activeMotion.unit}`;
-  }, [activeMotion, progress]);
+  }, [activeMotion, progress, isPathologyActive]);
 
   const exploredSet = useMemo(() => new Set(exploredMotionIds), [exploredMotionIds]);
 
@@ -230,6 +255,7 @@ export const AnatomySandbox: React.FC<AnatomySandboxProps> = ({
                     <div>
                       <div className="motion-list-name">
                         {planeFilter === 'all' ? motion.shortLabel : motion.nameZh}
+                        {motion.pathology && <span className="pathology-mini-tag">含病理</span>}
                       </div>
                       <div className="motion-list-meta">
                         {pm.nameZh} · ROM {motion.romMin}–{motion.romMax}
@@ -250,26 +276,65 @@ export const AnatomySandbox: React.FC<AnatomySandboxProps> = ({
           </div>
         </aside>
 
-        {/* Center Stage: 3D Interactive Viewport + Goniometer Scrubber */}
+        {/* Center Stage: 3D Interactive Viewport + Pathology Switch + Goniometer Scrubber */}
         <section className="sandbox-center" aria-label="三维关节运动演示视口">
+          {activeMotion.pathology && (
+            <div className="pathology-toggle-bar" role="group" aria-label="正常生理与临床病理仿真对比">
+              <div className="pathology-toggle-info">
+                <Stethoscope size={15} aria-hidden="true" />
+                <span>
+                  {isPathologyActive
+                    ? `正在演示临床病理：${activeMotion.pathology.conditionName}（${activeMotion.pathology.clinicalSign}）`
+                    : `本关节支持临床病理仿真对照：${activeMotion.pathology.conditionName}`}
+                </span>
+              </div>
+              <div className="pathology-segmented">
+                <button
+                  type="button"
+                  className={`seg-btn ${!isPathologyActive ? 'is-active' : ''}`}
+                  onClick={() => setPathologyMode(false)}
+                >
+                  健康生理态
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn seg-btn--path ${isPathologyActive ? 'is-active' : ''}`}
+                  onClick={() => setPathologyMode(true)}
+                >
+                  临床病理态
+                </button>
+              </div>
+            </div>
+          )}
+
           <AnatomyViewport3D
             pose={currentPose}
             cameraPreset={activeMotion.cameraPreset}
             activePlane={activeMotion.plane}
             titleBadge={activeMotion.nameZh}
             subtitleBadge={activeMotion.nameEn}
+            pathologyBadge={
+              isPathologyActive && activeMotion.pathology
+                ? activeMotion.pathology.conditionName
+                : undefined
+            }
             angleValueLabel={currentNumericVal}
-            romMaxLabel={`${activeMotion.romMin}–${activeMotion.romMax}${activeMotion.unit}`}
+            romMaxLabel={
+              isPathologyActive && activeMotion.pathology
+                ? `受限 ≤${activeMotion.pathology.maxRomDeg}${activeMotion.unit}`
+                : `${activeMotion.romMin}–${activeMotion.romMax}${activeMotion.unit}`
+            }
             isPlaying={isPlaying}
             onTogglePlay={() => setIsPlaying((v) => !v)}
+            onPickRegion={handleSelectRegion}
           />
 
-          {/* Manual Goniometer Scrubber Bar */}
+          {/* Manual Goniometer Scrubber Bar + Muscle Color Legend */}
           <div className="studio-card scrubber-bar">
             <div className="scrubber-top">
               <label htmlFor="rom-scrubber" className="scrubber-label">
                 <Sliders size={15} aria-hidden="true" />
-                <span>手动关节角度量角器（拖动逐帧观察骨骼与肌群协同）</span>
+                <span>手动关节角度量角器（拖动逐帧观察骨骼、原动肌与拮抗肌交互抑制）</span>
               </label>
               <div className="speed-pills" role="group" aria-label="演示动画倍速">
                 {[0.5, 1, 1.5].map((sp) => (
@@ -298,8 +363,23 @@ export const AnatomySandbox: React.FC<AnatomySandboxProps> = ({
                 }}
                 className="clinical-slider"
               />
-              <span className="mono-num">{activeMotion.romMax}{activeMotion.unit}</span>
+              <span className="mono-num">
+                {isPathologyActive && activeMotion.pathology
+                  ? `${activeMotion.pathology.maxRomDeg}${activeMotion.unit}`
+                  : `${activeMotion.romMax}${activeMotion.unit}`}
+              </span>
               <span className="scrubber-readout">{currentNumericVal}</span>
+            </div>
+            <div className="viewport-legend-row">
+              <span>
+                <i className="legend-dot legend-dot--agonist" aria-hidden="true" />
+                珊瑚红：原动肌主动收缩
+              </span>
+              <span>
+                <i className="legend-dot legend-dot--antagonist" aria-hidden="true" />
+                冰蓝：拮抗肌离心伸展
+              </span>
+              <span>💡 提示：直接点击 3D 人体模型的任意发光关节环即可快速切换解剖部位</span>
             </div>
           </div>
         </section>
@@ -380,6 +460,16 @@ export const AnatomySandbox: React.FC<AnatomySandboxProps> = ({
               {activeMotion.dailyExample}
             </p>
           </div>
+
+          {isPathologyActive && activeMotion.pathology && (
+            <div className="monograph-callout monograph-callout--pathology">
+              <div className="callout-head">
+                <Stethoscope size={14} aria-hidden="true" />
+                <span>病理生物力学机制：{activeMotion.pathology.conditionName}</span>
+              </div>
+              <p>{activeMotion.pathology.mechanism}</p>
+            </div>
+          )}
 
           <div className="monograph-callout monograph-callout--clinical">
             <div className="callout-head">

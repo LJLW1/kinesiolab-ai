@@ -112,6 +112,16 @@ export interface JointPoseState {
   arcAngleDeg?: number;
   arcPlane?: PlaneId;
   activeMuscles?: MuscleGroupId[];
+  antagonistMuscles?: MuscleGroupId[];
+  pathologyAlert?: boolean;
+}
+
+export interface PathologySimulation {
+  conditionName: string;
+  clinicalSign: string;
+  maxRomDeg: number;
+  mechanism: string;
+  evaluatePathologyPose: (progress: number) => JointPoseState;
 }
 
 export interface PlaneMeta {
@@ -149,6 +159,8 @@ export interface JointMotionSpec {
   agonists: string[];
   antagonists: string[];
   activeMuscles: MuscleGroupId[];
+  antagonistMuscles?: MuscleGroupId[];
+  pathology?: PathologySimulation;
   biomechanicsDesc: string;
   clinicalPearl: string;
   commonMistake: string;
@@ -233,8 +245,16 @@ export interface AIPoseEvaluationRecord {
   feedback: string;
 }
 
+export interface ExperimentTraceEvent {
+  id: string;
+  timestamp: string;
+  category: '3D微课' | '病理仿真' | '场景闯关' | 'AI评分' | '体感考核';
+  detail: string;
+}
+
 export interface LearningProgress {
   exploredMotionIds: string[];
+  pathologyExploredIds: string[];
   questCompletedIds: string[];
   questScoreTotal: number;
   questAttemptCount: number;
@@ -245,4 +265,6 @@ export interface LearningProgress {
   drillTotalCount: number;
   missedPairs: { expected: string; chosen: string; regionId: RegionId; count: number }[];
   aiPoseRecords: AIPoseEvaluationRecord[];
+  aiExamCompletedCount: number;
+  traceLog: ExperimentTraceEvent[];
 }

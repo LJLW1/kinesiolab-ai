@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Award,
   CheckCircle2,
+  ClipboardList,
   Download,
   FileText,
   Printer,
@@ -122,14 +123,17 @@ export const ReportHub: React.FC<ReportHubProps> = ({
       summary: {
         overallReadinessScore: overallReadiness,
         exploredMotions: `${progress.exploredMotionIds.length}/${JOINT_MOTIONS.length}`,
+        pathologiesSimulated: `${progress.pathologyExploredIds.length}/6`,
         questsCompleted: `${progress.questCompletedIds.length}/${SCENARIO_QUESTS.length}`,
         calibrationsCompleted: `${progress.calibrationCompletedIds.length}/${CALIBRATION_TASKS.length}`,
         rapidDrillBestScore: progress.drillBestScore,
         aiPoseEvaluationsCount: progress.aiPoseRecords.length,
+        aiMotionExamPasses: progress.aiExamCompletedCount,
       },
       regionMastery: regionScores,
       aiPoseEvaluations: progress.aiPoseRecords,
       missedConfusionPairs: progress.missedPairs,
+      experimentTraceLog: progress.traceLog,
     };
 
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -156,11 +160,11 @@ export const ReportHub: React.FC<ReportHubProps> = ({
           <span className="kpi-sub">由 7 大解剖区域加权计算</span>
         </div>
         <div className="studio-card kpi-card">
-          <span className="kpi-label">3D 解剖微课探索</span>
+          <span className="kpi-label">3D 解剖 + 病理仿真</span>
           <strong className="kpi-value mono-num">
             {progress.exploredMotionIds.length} / {JOINT_MOTIONS.length}
           </strong>
-          <span className="kpi-sub">覆盖参考图全部标准动作</span>
+          <span className="kpi-sub">已对照临床病理 {progress.pathologyExploredIds.length} / 6 组</span>
         </div>
         <div className="studio-card kpi-card">
           <span className="kpi-label">场景闯关 + 角度调校</span>
@@ -171,9 +175,11 @@ export const ReportHub: React.FC<ReportHubProps> = ({
           <span className="kpi-sub">极速辨析最高分 {progress.drillBestScore}</span>
         </div>
         <div className="studio-card kpi-card">
-          <span className="kpi-label">AI 动作评分记录</span>
-          <strong className="kpi-value mono-num">{progress.aiPoseRecords.length} 次</strong>
-          <span className="kpi-sub">端侧关键点姿态量化存档</span>
+          <span className="kpi-label">AI 动作评分 + 体感考核</span>
+          <strong className="kpi-value mono-num">
+            {progress.aiPoseRecords.length} 次 / {progress.aiExamCompletedCount} 通关
+          </strong>
+          <span className="kpi-sub">端侧关键点姿态与规范保持量化</span>
         </div>
       </section>
 
@@ -411,6 +417,25 @@ export const ReportHub: React.FC<ReportHubProps> = ({
                 </li>
               ))}
             </ul>
+          </section>
+
+          {/* Virtual Simulation Experiment Traceable Log (ilab-x standard!) */}
+          <section className="studio-card report-card" aria-label="虚拟仿真全过程可追溯实验日志">
+            <div className="report-card-head">
+              <h2>
+                <ClipboardList size={17} aria-hidden="true" />
+                虚拟仿真全过程可追溯实验日志（共 {progress.traceLog.length} 条）
+              </h2>
+            </div>
+            <ol className="trace-log-list">
+              {progress.traceLog.slice(0, 8).map((ev) => (
+                <li key={ev.id} className="trace-log-item">
+                  <span className="trace-time mono-num">{ev.timestamp}</span>
+                  <span className="trace-cat">{ev.category}</span>
+                  <span className="trace-detail">{ev.detail}</span>
+                </li>
+              ))}
+            </ol>
           </section>
         </div>
       </div>

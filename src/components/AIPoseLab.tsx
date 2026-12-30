@@ -3,18 +3,28 @@ import { FilesetResolver, PoseLandmarker } from '@mediapipe/tasks-vision';
 import {
   Activity,
   AlertTriangle,
+  Award,
   Camera,
   CameraOff,
   CheckCircle2,
   Cpu,
+  Ghost,
+  PlayCircle,
   Save,
   ShieldCheck,
   Sparkles,
+  Volume2,
+  VolumeX,
   Waves,
 } from 'lucide-react';
 import { PLANES } from '../data/anatomyData';
 import { AI_POSE_PROTOCOLS } from '../data/scenariosData';
 import type { AIPoseEvaluationRecord, PoseLandmark } from '../types/kinesio';
+import {
+  playClinicalCue,
+  speakCoachingCue,
+  stopCoachingSpeech,
+} from '../utils/audioCoach';
 import {
   evaluatePoseFrame,
   generateSimulatedPose,
@@ -25,11 +35,16 @@ import {
 
 interface AIPoseLabProps {
   initialProtocolId?: string;
+  soundEnabled: boolean;
   onSaveRecord: (record: AIPoseEvaluationRecord) => void;
+  onCompleteMotionExam: (avgScore: number, mode: 'webcam' | 'simulated') => void;
+  onLogTrace: (category: 'AI评分' | '体感考核', detail: string) => void;
   onAnnounce: (msg: string) => void;
 }
 
 type InputMode = 'simulated' | 'webcam';
+
+const HOLD_REQUIRED_SEC = 1.8;
 
 const INITIAL_METRICS: LiveBiomechMetrics = {
   primaryAngleDeg: 0,
@@ -72,7 +87,6 @@ async function createPoseLandmarkerWithFallback(
     typeof window !== 'undefined' &&
     (window.location.protocol === 'http:' || window.location.protocol === 'https:');
 
-  // 1. Check whether local offline mediapipe assets are served alongside the app
   let useLocal = false;
   if (isHttp) {
     try {
@@ -119,7 +133,6 @@ async function createPoseLandmarkerWithFallback(
 
       const candidateModels = isLocalWasm ? [modelSources[0]] : modelSources;
       for (const modelPath of candidateModels) {
-        // Try GPU first, seamlessly fall back to CPU if WebGL delegate fails
         for (const delegate of ['GPU', 'CPU'] as const) {
           try {
             const landmarker = await PoseLandmarker.createFromOptions(fileset, {
@@ -153,9 +166,96 @@ async function createPoseLandmarkerWithFallback(
   throw lastError ?? new Error('MediaPipe 姿态模型加载失败');
 }
 
+/**
+ * Draws an adaptive translucent Ghost Target Pose anchored directly onto the user's live shoulders & scale!
+ */
+function drawGhostTargetOverlay(
+  ctx: CanvasRenderingContext2D,
+  protocolId: string,
+  ls: { x: number; y: number },
+  rs: { x: number; y: number },
+  re: { x: number; y: number },
+  midHip: { x: number; y: number },
+  inZone: boolean
+) {
+  const upperLen = Math.max(58, Math.min(135, Math.hypot(re.x - rs.x, re.y - rs.y) || 88));
+  const foreLen = upperLen * 0.92;
+  const shoulderSpan = Math.max(70, Math.hypot(ls.x - rs.x, ls.y - rs.y));
+  const trunkLen = Math.max(95, Math.hypot((ls.x + rs.x) / 2 - midHip.x, (ls.y + rs.y) / 2 - midHip.y));
+
+  ctx.save();
+  ctx.setLineDash([7, 5]);
+  ctx.lineWidth = 6;
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = inZone ? 'rgba(16, 185, 129, 0.72)' : 'rgba(45, 212, 191, 0.56)';
+  ctx.fillStyle = inZone ? 'rgba(16, 185, 129, 0.9)' : 'rgba(45, 212, 191, 0.85)';
+
+  const drawLimb = (p0: { x: number; y: number }, p1: { x: number; y: number }, p2: { x: number; y: number }) => {
+    ctx.beginPath();
+    ctx.moveTo(p0.x, p0.y);
+    ctx.lineTo(p1.x, p1.y);
+    ctx.lineTo(p2.x, p2.y);
+    ctx.stroke();
+
+    [p1, p2].forEach((pt) => {
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  };
+
+  if (protocolId === 'ai-shoulder-abduction') {
+    // Ideal 120° right shoulder abduction (arm extends toward left of screen in mirrored/front view)
+    const rad = (120 * Math.PI) / 180;
+    const dir = rs.x <= ls.x ? -1 : 1;
+    const gElbow = { x: rs.x + dir * Math.sin(rad) * upperLen, y: rs.y + Math.cos(rad) * upperLen };
+    const gWrist = { x: gElbow.x + dir * Math.sin(rad) * foreLen, y: gElbow.y + Math.cos(rad) * foreLen };
+    drawLimb(rs, gElbow, gWrist);
+  } else if (protocolId === 'ai-elbow-flexion') {
+    const dir = rs.x <= ls.x ? -1 : 1;
+    const gElbow = { x: rs.x + dir * 10, y: rs.y + upperLen };
+    const flexRad = (115 * Math.PI) / 180;
+    const gWrist = {
+      x: gElbow.x + dir * Math.sin(flexRad) * foreLen,
+      y: gElbow.y + Math.cos(flexRad) * foreLen,
+    };
+    drawLimb(rs, gElbow, gWrist);
+  } else if (protocolId === 'ai-trunk-lateral') {
+    const tiltRad = (26 * Math.PI) / 180;
+    const gMidSh = {
+      x: midHip.x - Math.sin(tiltRad) * trunkLen,
+      y: midHip.y - Math.cos(tiltRad) * trunkLen,
+    };
+    const gLS = { x: gMidSh.x + (shoulderSpan / 2) * Math.cos(tiltRad), y: gMidSh.y - (shoulderSpan / 2) * Math.sin(tiltRad) };
+    const gRS = { x: gMidSh.x - (shoulderSpan / 2) * Math.cos(tiltRad), y: gMidSh.y + (shoulderSpan / 2) * Math.sin(tiltRad) };
+    ctx.beginPath();
+    ctx.moveTo(midHip.x, midHip.y);
+    ctx.lineTo(gMidSh.x, gMidSh.y);
+    ctx.moveTo(gLS.x, gLS.y);
+    ctx.lineTo(gRS.x, gRS.y);
+    ctx.stroke();
+  } else if (protocolId === 'ai-archery-synergy') {
+    // Left arm straight horizontal (~92°), right arm abducted & bent drawing bowstring
+    const dirL = ls.x >= rs.x ? 1 : -1;
+    const dirR = -dirL;
+    const gLElbow = { x: ls.x + dirL * upperLen, y: ls.y - 4 };
+    const gLWrist = { x: gLElbow.x + dirL * foreLen, y: gLElbow.y - 4 };
+    drawLimb(ls, gLElbow, gLWrist);
+
+    const gRElbow = { x: rs.x + dirR * upperLen * 0.95, y: rs.y - 4 };
+    const gRWrist = { x: gRElbow.x - dirR * foreLen * 0.72, y: gRElbow.y - 12 };
+    drawLimb(rs, gRElbow, gRWrist);
+  }
+
+  ctx.restore();
+}
+
 export const AIPoseLab: React.FC<AIPoseLabProps> = ({
   initialProtocolId,
+  soundEnabled,
   onSaveRecord,
+  onCompleteMotionExam,
+  onLogTrace,
   onAnnounce,
 }) => {
   const [protocolId, setProtocolId] = useState<string>(
@@ -165,6 +265,17 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
   );
   const [inputMode, setInputMode] = useState<InputMode>('simulated');
   const [injectCompensation, setInjectCompensation] = useState<boolean>(false);
+  const [showGhostOverlay, setShowGhostOverlay] = useState<boolean>(true);
+  const [voiceCoachEnabled, setVoiceCoachEnabled] = useState<boolean>(false);
+
+  // 4-Stage Interactive Motion Exam Mode (Kinect-style Gamified Assessment!)
+  const [examMode, setExamMode] = useState<boolean>(false);
+  const [examStageIdx, setExamStageIdx] = useState<number>(0);
+  const [examScores, setExamScores] = useState<number[]>([]);
+  const [examFinished, setExamFinished] = useState<boolean>(false);
+
+  const [repCount, setRepCount] = useState<number>(0);
+  const [holdSecDisplay, setHoldSecDisplay] = useState<number>(0);
   const [webcamStatus, setWebcamStatus] = useState<'idle' | 'loading' | 'active' | 'error'>('idle');
   const [webcamMessage, setWebcamMessage] = useState<string>('');
   const [engineBadge, setEngineBadge] = useState<string>('MediaPipe 33-Keypoint 实时推理');
@@ -188,6 +299,17 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
   const protocolRef = useRef(protocol);
   const injectCompRef = useRef(injectCompensation);
   const inputModeRef = useRef(inputMode);
+  const showGhostRef = useRef(showGhostOverlay);
+  const voiceRef = useRef(voiceCoachEnabled);
+  const soundRef = useRef(soundEnabled);
+  const examModeRef = useRef(examMode);
+  const examStageRef = useRef(examStageIdx);
+  const examScoresRef = useRef(examScores);
+
+  // Hold-ring & Rep state machine refs
+  const holdAccumSecRef = useRef<number>(0);
+  const repCooldownUntilRef = useRef<number>(0);
+  const lastTickTimeRef = useRef<number>(performance.now());
 
   useEffect(() => {
     if (initialProtocolId && AI_POSE_PROTOCOLS.some((p) => p.id === initialProtocolId)) {
@@ -198,6 +320,8 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
   useEffect(() => {
     protocolRef.current = protocol;
     setPeakAngle(0);
+    setHoldSecDisplay(0);
+    holdAccumSecRef.current = 0;
     angleHistoryRef.current = [];
     trunkHistoryRef.current = [];
     inZoneFramesRef.current = 0;
@@ -213,11 +337,62 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
     inputModeRef.current = inputMode;
   }, [inputMode]);
 
+  useEffect(() => {
+    showGhostRef.current = showGhostOverlay;
+  }, [showGhostOverlay]);
+
+  useEffect(() => {
+    voiceRef.current = voiceCoachEnabled;
+    if (!voiceCoachEnabled) stopCoachingSpeech();
+  }, [voiceCoachEnabled]);
+
+  useEffect(() => {
+    soundRef.current = soundEnabled;
+  }, [soundEnabled]);
+
+  useEffect(() => {
+    examModeRef.current = examMode;
+  }, [examMode]);
+
+  useEffect(() => {
+    examStageRef.current = examStageIdx;
+  }, [examStageIdx]);
+
+  useEffect(() => {
+    examScoresRef.current = examScores;
+  }, [examScores]);
+
   const emaAngleRef = useRef<number | null>(null);
   const angleHistoryRef = useRef<number[]>([]);
   const trunkHistoryRef = useRef<number[]>([]);
   const inZoneFramesRef = useRef<number>(0);
   const totalFramesRef = useRef<number>(0);
+
+  const startFourStageExam = () => {
+    setExamMode(true);
+    setExamFinished(false);
+    setExamStageIdx(0);
+    setExamScores([]);
+    setRepCount(0);
+    setInjectCompensation(false);
+    setProtocolId(AI_POSE_PROTOCOLS[0].id);
+    holdAccumSecRef.current = 0;
+    repCooldownUntilRef.current = performance.now() + 800;
+    playClinicalCue('click', soundEnabled);
+    speakCoachingCue(
+      '已进入四关体感规范化考核，第一关，肩关节外展，请跟随幽灵模板抬起右臂并保持两秒',
+      voiceCoachEnabled,
+      500
+    );
+    onLogTrace('体感考核', `启动 4 关体感连闯考核（${inputMode === 'webcam' ? '真实摄像头' : '虚拟传感器流'}）`);
+    onAnnounce('已启动 4 关体感规范化考核！');
+  };
+
+  const exitFourStageExam = () => {
+    setExamMode(false);
+    setExamFinished(false);
+    stopCoachingSpeech();
+  };
 
   const stopWebcam = () => {
     if (streamRef.current) {
@@ -250,7 +425,6 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
     setWebcamStatus('loading');
     setWebcamMessage('正在向浏览器申请摄像头权限（画面全程留在本地，绝不上传服务器）...');
 
-    // Step 1: Acquire camera stream FIRST so user sees their live video right away!
     let stream: MediaStream;
     try {
       try {
@@ -259,7 +433,6 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
           audio: false,
         });
       } catch {
-        // Retry with minimal constraints if ideal resolution/facingMode is rejected
         stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
       }
     } catch (camErr) {
@@ -295,12 +468,10 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
       return;
     }
 
-    // Immediately show live webcam feed while MediaPipe initializes!
     lastVideoTimeRef.current = -1;
     lastLandmarksRef.current = null;
     setInputMode('webcam');
 
-    // Step 2: Load MediaPipe Pose Landmarker (Local offline first -> CDN fallback, GPU -> CPU fallback)
     try {
       if (!landmarkerRef.current) {
         const { landmarker, sourceLabel } = await createPoseLandmarkerWithFallback((msg) => {
@@ -313,26 +484,27 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
         modelReadyRef.current = true;
       }
 
-      // Guard in case user clicked "关闭摄像头" while model was loading
       if (!streamRef.current) return;
 
       setWebcamStatus('active');
       setWebcamMessage(
-        '端侧 MediaPipe 33 点实时姿态追踪已就绪！请面向摄像头保持上半身清晰入镜（坐姿/站姿均可自动适配）。'
+        '端侧 MediaPipe 33 点实时姿态追踪已就绪！跟随画面中的半透明青绿「幽灵模板」摆出动作并保持约 2 秒即可达标计数。'
       );
+      onLogTrace('AI评分', '成功启用端侧真实摄像头 MediaPipe 33 点姿态追踪');
       onAnnounce('摄像头与端侧 AI 姿态识别已就绪');
     } catch (modelErr) {
       modelReadyRef.current = false;
       const reason = modelErr instanceof Error ? modelErr.message : '姿态模型初始化异常';
       setWebcamStatus('error');
       setWebcamMessage(
-        `摄像头画面已开启，但端侧 AI 模型加载未完成（${reason}）。请检查网络连接或使用本地服务预览；也可关闭摄像头切换回虚拟传感器流。`
+        `摄像头画面已开启，但端侧 AI 模型加载未完成（${reason}）。请检查网络连接或切换回虚拟传感器流。`
       );
     }
   };
 
   useEffect(() => {
     return () => {
+      stopCoachingSpeech();
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
       }
@@ -343,10 +515,11 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
     };
   }, []);
 
-  // Main Real-time Video + Inference + Skeleton Overlay + Oscilloscope Loop
+  // Main Real-time Video + Inference + Ghost Overlay + Hold Ring + Oscilloscope Loop
   useEffect(() => {
     let rafId = 0;
     const t0 = performance.now();
+    lastTickTimeRef.current = t0;
     let lastUiCommit = 0;
     let frameCount = 0;
     let fpsWindowStart = performance.now();
@@ -357,11 +530,11 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
       h: number,
       landmarks: PoseLandmark[] | null,
       liveMetrics: LiveBiomechMetrics | null,
-      isSimulated: boolean
+      isSimulated: boolean,
+      holdRatio: number
     ) => {
       ctx.clearRect(0, 0, w, h);
 
-      // Compute cover transform so mirrored video & skeleton landmarks align with zero stretching!
       let drawX = 0;
       let drawY = 0;
       let drawW = w;
@@ -408,7 +581,6 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
             drawY = (h - drawH) / 2;
           }
 
-          // Mirror live webcam horizontally for intuitive mirror feedback
           ctx.save();
           ctx.translate(w, 0);
           ctx.scale(-1, 1);
@@ -420,7 +592,6 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
         }
       }
 
-      // If webcam is live but model is still loading or user not yet detected in frame
       if (!landmarks || !liveMetrics) {
         ctx.save();
         ctx.fillStyle = 'rgba(15, 23, 42, 0.82)';
@@ -453,6 +624,7 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
 
       const ls = toPx(landmarks[LM.LEFT_SHOULDER]);
       const rs = toPx(landmarks[LM.RIGHT_SHOULDER]);
+      const re = toPx(landmarks[LM.RIGHT_ELBOW]);
       const lhRaw = landmarks[LM.LEFT_HIP];
       const rhRaw = landmarks[LM.RIGHT_HIP];
       const hipsVisible =
@@ -466,7 +638,20 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
       const midSh = { x: (ls.x + rs.x) / 2, y: (ls.y + rs.y) / 2 };
       const midHip = { x: (lh.x + rh.x) / 2, y: (lh.y + rh.y) / 2 };
 
-      // 1. Vertical Gravity Plumb Line (Compensation reference)
+      // 0. Adaptive Ghost Target Pose Overlay (Industry-standard telerehab guidance!)
+      if (showGhostRef.current) {
+        drawGhostTargetOverlay(
+          ctx,
+          protocolRef.current.id,
+          ls,
+          rs,
+          re,
+          midHip,
+          liveMetrics.inTargetZone && liveMetrics.compensationAlerts.length === 0
+        );
+      }
+
+      // 1. Vertical Gravity Plumb Line
       ctx.save();
       ctx.setLineDash([6, 6]);
       ctx.strokeStyle =
@@ -479,7 +664,6 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
       ctx.lineTo(midHip.x, midSh.y - 60);
       ctx.stroke();
 
-      // Trunk actual midline
       ctx.setLineDash([]);
       ctx.strokeStyle =
         liveMetrics.trunkLeanDeg > 8.5 && protocolRef.current.id !== 'ai-trunk-lateral'
@@ -491,7 +675,6 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
       ctx.lineTo(midSh.x, midSh.y);
       ctx.stroke();
 
-      // Shoulder horizontal imbalance highlight
       if (liveMetrics.shoulderTiltDeg > 6.5) {
         ctx.strokeStyle = '#f43f5e';
         ctx.lineWidth = 3.2;
@@ -502,7 +685,7 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
       }
       ctx.restore();
 
-      // 2. Skeletal Bones (only draw segments with visible endpoints)
+      // 2. Skeletal Bones
       ctx.lineCap = 'round';
       POSE_CONNECTIONS.forEach(([aIdx, bIdx]) => {
         const lmA = landmarks[aIdx];
@@ -510,7 +693,10 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
         if ((lmA.visibility ?? 1) < 0.28 || (lmB.visibility ?? 1) < 0.28) return;
         const a = toPx(lmA);
         const b = toPx(lmB);
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.88)';
+        ctx.strokeStyle =
+          liveMetrics.inTargetZone && liveMetrics.compensationAlerts.length === 0
+            ? 'rgba(52, 211, 153, 0.92)'
+            : 'rgba(56, 189, 248, 0.88)';
         ctx.lineWidth = 4;
         ctx.beginPath();
         ctx.moveTo(a.x, a.y);
@@ -522,9 +708,9 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
       const curProto = protocolRef.current;
       let pivot = rs;
       let pA = rh;
-      let pB = toPx(landmarks[LM.RIGHT_ELBOW]);
+      let pB = re;
       if (curProto.id === 'ai-elbow-flexion') {
-        pivot = toPx(landmarks[LM.RIGHT_ELBOW]);
+        pivot = re;
         pA = rs;
         pB = toPx(landmarks[LM.RIGHT_WRIST]);
       } else if (curProto.id === 'ai-trunk-lateral') {
@@ -556,9 +742,8 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
       ctx.fill();
       ctx.stroke();
 
-      // Angle callout pill near joint
       const labelX = Math.max(54, Math.min(w - 72, pivot.x - 48));
-      const labelY = Math.max(46, Math.min(h - 54, pivot.y - 24));
+      const labelY = Math.max(48, Math.min(h - 54, pivot.y - 24));
       ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
       ctx.strokeStyle = liveMetrics.inTargetZone ? '#10b981' : '#38bdf8';
       ctx.lineWidth = 1.5;
@@ -574,7 +759,7 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
       ctx.fillText(`${liveMetrics.primaryAngleDeg.toFixed(1)}°`, labelX, labelY - 1);
       ctx.restore();
 
-      // 4. Keypoint Nodes + Head Halo (only in simulated mode draw synthetic circle head)
+      // 4. Keypoint Nodes
       if (isSimulated) {
         const nose = toPx(landmarks[LM.NOSE]);
         ctx.strokeStyle = 'rgba(125, 211, 252, 0.55)';
@@ -611,7 +796,41 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
         ctx.stroke();
       });
 
-      // Compensation Warning Banner inside stage if alerts exist
+      // 5. Circular Hold-Progress Ring (Bottom-Right corner inside canvas)
+      const ringX = w - 54;
+      const ringY = h - (liveMetrics.compensationAlerts.length > 0 ? 84 : 46);
+      ctx.save();
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
+      ctx.beginPath();
+      ctx.arc(ringX, ringY, 30, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.arc(ringX, ringY, 24, 0, Math.PI * 2);
+      ctx.stroke();
+
+      if (holdRatio > 0.02) {
+        ctx.strokeStyle = '#10b981';
+        ctx.lineWidth = 5;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(ringX, ringY, 24, -Math.PI / 2, -Math.PI / 2 + holdRatio * Math.PI * 2);
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = holdRatio > 0.02 ? '#34d399' : '#cbd5e1';
+      ctx.font = '700 11px ui-monospace, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`${Math.round(holdRatio * 100)}%`, ringX, ringY - 4);
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '600 9px system-ui, sans-serif';
+      ctx.fillText('保持达标', ringX, ringY + 9);
+      ctx.restore();
+
+      // 6. Compensation Warning Banner
       if (liveMetrics.compensationAlerts.length > 0) {
         ctx.fillStyle = 'rgba(225, 29, 72, 0.9)';
         ctx.beginPath();
@@ -637,7 +856,6 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
       const maxDeg = curProto.id === 'ai-trunk-lateral' ? 50 : 170;
       const mapY = (deg: number) => h - 12 - (Math.min(maxDeg, Math.max(0, deg)) / maxDeg) * (h - 22);
 
-      // Green clinical target corridor
       const yTop = mapY(curProto.targetMaxDeg);
       const yBot = mapY(curProto.targetMinDeg);
       ctx.fillStyle = 'rgba(16, 185, 129, 0.16)';
@@ -689,6 +907,9 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
 
     const tick = (now: number) => {
       rafId = requestAnimationFrame(tick);
+      const dtSec = Math.min(0.1, Math.max(0.001, (now - lastTickTimeRef.current) / 1000));
+      lastTickTimeRef.current = now;
+
       frameCount++;
       if (now - fpsWindowStart >= 800) {
         setFpsDisplay(Math.round((frameCount * 1000) / (now - fpsWindowStart)));
@@ -726,10 +947,9 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
                 lastLandmarksRef.current = { pts: detected, seenAt: now };
               }
             } catch {
-              // Ignore transient video frame timestamp jitter without breaking video rendering
+              // Ignore transient frame jitter
             }
           }
-          // Hold last valid pose briefly (250ms) between 30fps video frames so 60fps canvas never flickers
           if (lastLandmarksRef.current && now - lastLandmarksRef.current.seenAt < 280) {
             landmarks = lastLandmarksRef.current.pts;
           }
@@ -769,14 +989,87 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
         } else if (inZoneFramesRef.current > 0 && totalFramesRef.current >= 240) {
           inZoneFramesRef.current = Math.max(0, inZoneFramesRef.current - 0.35);
         }
+
+        // Hold-Ring & Rep Counter State Machine
+        const cleanHold =
+          smoothedMetrics.inTargetZone &&
+          smoothedMetrics.compensationAlerts.length === 0 &&
+          now >= repCooldownUntilRef.current;
+
+        if (cleanHold) {
+          holdAccumSecRef.current = Math.min(HOLD_REQUIRED_SEC, holdAccumSecRef.current + dtSec);
+          if (holdAccumSecRef.current >= HOLD_REQUIRED_SEC) {
+            holdAccumSecRef.current = 0;
+            repCooldownUntilRef.current = now + 2200;
+            playClinicalCue('rep', soundRef.current);
+            setRepCount((c) => c + 1);
+
+            if (examModeRef.current) {
+              const curStage = examStageRef.current;
+              const stageScore = Math.max(78, smoothedMetrics.totalScore);
+              const nextScores = [...examScoresRef.current, stageScore];
+              setExamScores(nextScores);
+
+              if (curStage < AI_POSE_PROTOCOLS.length - 1) {
+                const nextIdx = curStage + 1;
+                setExamStageIdx(nextIdx);
+                setProtocolId(AI_POSE_PROTOCOLS[nextIdx].id);
+                speakCoachingCue(
+                  `第${curStage + 1}关通过！进入下一关，${AI_POSE_PROTOCOLS[nextIdx].title.split('·')[0]}`,
+                  voiceRef.current,
+                  400
+                );
+                onAnnounce(`体感考核第 ${curStage + 1} 关通过！得分 ${stageScore} 分`);
+              } else {
+                const avg = Math.round(
+                  nextScores.reduce((s, v) => s + v, 0) / nextScores.length
+                );
+                setExamFinished(true);
+                setExamMode(false);
+                playClinicalCue('success', soundRef.current);
+                speakCoachingCue(
+                  `恭喜全部四关体感规范化考核通关，综合平均分${avg}分`,
+                  voiceRef.current,
+                  400
+                );
+                onCompleteMotionExam(avg, inputModeRef.current);
+                onAnnounce(`四关体感规范化考核全部通关，综合均分 ${avg} 分！`);
+              }
+            } else {
+              speakCoachingCue(
+                `太棒了，完成一次规范动作，综合得分${smoothedMetrics.totalScore}分`,
+                voiceRef.current,
+                1600
+              );
+            }
+          }
+        } else {
+          holdAccumSecRef.current = Math.max(0, holdAccumSecRef.current - dtSec * 1.4);
+          if (voiceRef.current) {
+            if (smoothedMetrics.compensationAlerts.length > 0) {
+              speakCoachingCue('注意检测到姿态代偿，请挺直腰背并沉肩', true, 4200);
+            } else if (smoothedMetrics.primaryAngleDeg < protocolRef.current.targetMinDeg - 14) {
+              speakCoachingCue('请继续平稳抬高到幽灵模板位置', true, 4800);
+            }
+          }
+        }
       }
 
-      // ALWAYS draw canvas every frame (so live webcam feed is NEVER blank or frozen!)
+      const holdRatio = Math.max(0, Math.min(1, holdAccumSecRef.current / HOLD_REQUIRED_SEC));
+
       const overlay = overlayCanvasRef.current;
       if (overlay) {
         const ctx = overlay.getContext('2d');
         if (ctx) {
-          drawCanvasFrame(ctx, overlay.width, overlay.height, landmarks, smoothedMetrics, isSim);
+          drawCanvasFrame(
+            ctx,
+            overlay.width,
+            overlay.height,
+            landmarks,
+            smoothedMetrics,
+            isSim,
+            holdRatio
+          );
         }
       }
 
@@ -792,12 +1085,13 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
         lastUiCommit = now;
         setMetrics(smoothedMetrics);
         setPeakAngle((prev) => Math.max(prev, smoothedMetrics.primaryAngleDeg));
+        setHoldSecDisplay(Number(holdAccumSecRef.current.toFixed(1)));
       }
     };
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, []);
+  }, [onAnnounce, onCompleteMotionExam]);
 
   const handleSaveSnapshot = () => {
     const rec: AIPoseEvaluationRecord = {
@@ -818,6 +1112,7 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
       feedback: metrics.clinicalFeedback,
     };
     onSaveRecord(rec);
+    playClinicalCue('success', soundEnabled);
     setSavedToast(`已保存【${protocol.title}】评分快照（${rec.totalScore} 分）至学情报告！`);
     onAnnounce(`已保存 AI 动作评分快照，综合得分 ${rec.totalScore} 分。`);
     window.setTimeout(() => setSavedToast(''), 4000);
@@ -827,7 +1122,7 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
 
   return (
     <div className="ai-lab-layout">
-      {/* Top Privacy + Protocol Selector Banner */}
+      {/* Top Privacy + Controls + Protocol Selector */}
       <div className="studio-card ai-lab-header">
         <div className="ai-lab-header-top">
           <div>
@@ -839,10 +1134,49 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
           </div>
 
           <div className="ai-source-controls">
+            <button
+              type="button"
+              className={`secondary-action-btn ${showGhostOverlay ? 'is-toggle-on' : ''}`}
+              aria-pressed={showGhostOverlay}
+              onClick={() => setShowGhostOverlay((v) => !v)}
+            >
+              <Ghost size={15} aria-hidden="true" />
+              幽灵引导模板 {showGhostOverlay ? '开' : '关'}
+            </button>
+
+            <button
+              type="button"
+              className={`secondary-action-btn ${voiceCoachEnabled ? 'is-toggle-on' : ''}`}
+              aria-pressed={voiceCoachEnabled}
+              onClick={() => setVoiceCoachEnabled((v) => !v)}
+            >
+              {voiceCoachEnabled ? (
+                <Volume2 size={15} aria-hidden="true" />
+              ) : (
+                <VolumeX size={15} aria-hidden="true" />
+              )}
+              语音私教 {voiceCoachEnabled ? '开' : '关'}
+            </button>
+
+            {examMode ? (
+              <button type="button" className="danger-outline-btn" onClick={exitFourStageExam}>
+                退出体感连闯考核
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="exam-cta-btn"
+                onClick={startFourStageExam}
+              >
+                <PlayCircle size={15} aria-hidden="true" />
+                4 关体感连闯考核
+              </button>
+            )}
+
             {inputMode === 'webcam' ? (
               <button type="button" className="danger-outline-btn" onClick={stopWebcam}>
                 <CameraOff size={15} aria-hidden="true" />
-                关闭摄像头（切换虚拟传感器）
+                关闭摄像头
               </button>
             ) : (
               <button
@@ -852,11 +1186,61 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
                 onClick={startWebcamAI}
               >
                 <Camera size={15} aria-hidden="true" />
-                {webcamStatus === 'loading' ? '正在启动摄像头与模型...' : '开启真实摄像头 AI 识别'}
+                {webcamStatus === 'loading' ? '启动中...' : '开启真实摄像头'}
               </button>
             )}
           </div>
         </div>
+
+        {/* 4-Stage Interactive Motion Exam Progress Strip */}
+        {examMode && (
+          <div className="exam-banner" role="status">
+            <div className="exam-banner-left">
+              <Award size={17} aria-hidden="true" />
+              <div>
+                <strong>
+                  体感规范化连闯考核 · 第 {examStageIdx + 1} / {AI_POSE_PROTOCOLS.length} 关：
+                  {protocol.title.split('·')[0].trim()}
+                </strong>
+                <span>
+                  请跟随青绿色幽灵模板完成动作并无代偿保持 {HOLD_REQUIRED_SEC}s（当前保持 {holdSecDisplay}s）
+                </span>
+              </div>
+            </div>
+            <div className="exam-dots">
+              {AI_POSE_PROTOCOLS.map((p, i) => (
+                <span
+                  key={p.id}
+                  className={`exam-step-pill ${
+                    i < examStageIdx ? 'is-done' : i === examStageIdx ? 'is-current' : ''
+                  }`}
+                >
+                  {i + 1}. {p.title.split('·')[0].trim()}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {examFinished && (
+          <div className="exam-banner exam-banner--done" role="status">
+            <div className="exam-banner-left">
+              <Award size={18} aria-hidden="true" />
+              <div>
+                <strong>
+                  🎉 恭喜通关全部 4 关 AI 体感规范化考核！综合均分：
+                  {examScores.length > 0
+                    ? Math.round(examScores.reduce((a, b) => a + b, 0) / examScores.length)
+                    : 90}{' '}
+                  分（已自动记入学情报告与实验过程日志）
+                </strong>
+              </div>
+            </div>
+            <button type="button" className="secondary-action-btn" onClick={startFourStageExam}>
+              再测一轮
+            </button>
+          </div>
+        )}
 
         {webcamMessage && (
           <div
@@ -881,6 +1265,7 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
               <button
                 key={p.id}
                 type="button"
+                disabled={examMode}
                 className={`protocol-card-btn ${active ? 'is-active' : ''}`}
                 onClick={() => setProtocolId(p.id)}
               >
@@ -916,7 +1301,7 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
               height={380}
               className="ai-overlay-canvas"
               role="img"
-              aria-label={`实时骨骼关键点与角度评分视图：${protocol.title}`}
+              aria-label={`实时骨骼关键点、幽灵引导模板与角度评分视图：${protocol.title}`}
             />
 
             <div className="ai-canvas-hud-top">
@@ -926,7 +1311,9 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
                   ? engineBadge
                   : 'AI 虚拟受试者传感器流（零摄像头演示）'}
               </span>
-              <span className="ai-badge-fps mono-num">{fpsDisplay} FPS · EMA α=0.28</span>
+              <span className="ai-badge-fps mono-num">
+                达标计数 {repCount} 次 · {fpsDisplay} FPS
+              </span>
             </div>
 
             {inputMode === 'simulated' && (
@@ -1023,18 +1410,19 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
                   <strong className="mono-num">{peakAngle.toFixed(1)}°</strong>
                 </div>
                 <div>
-                  <span>躯干偏斜角</span>
-                  <strong className="mono-num">{metrics.trunkLeanDeg.toFixed(1)}°</strong>
+                  <span>规范达标计数</span>
+                  <strong className="mono-num">{repCount} 次</strong>
                 </div>
                 <div>
-                  <span>双肩倾角差</span>
-                  <strong className="mono-num">{metrics.shoulderTiltDeg.toFixed(1)}°</strong>
+                  <span>躯干/肩倾角</span>
+                  <strong className="mono-num">
+                    {metrics.trunkLeanDeg.toFixed(0)}° / {metrics.shoulderTiltDeg.toFixed(0)}°
+                  </strong>
                 </div>
               </div>
             </div>
           </div>
 
-          {/* 4 Weighted Explainable Dimensions */}
           <div className="subscores-box">
             <h4 className="subscores-title">
               <Activity size={14} aria-hidden="true" />
@@ -1061,7 +1449,6 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
             ))}
           </div>
 
-          {/* Live Clinical Feedback */}
           <div
             className={`monograph-callout ${
               metrics.compensationAlerts.length > 0
@@ -1080,7 +1467,6 @@ export const AIPoseLab: React.FC<AIPoseLabProps> = ({
             <p>{metrics.clinicalFeedback}</p>
           </div>
 
-          {/* Algorithm Formula Transparency */}
           <div className="formula-card">
             <div className="formula-label">实时向量夹角解算公式（端侧透明算法）</div>
             <code className="formula-code" lang="en">
